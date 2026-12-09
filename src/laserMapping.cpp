@@ -40,11 +40,14 @@
 #include <csignal>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <limits>
 #include <stdexcept>
+#include <sstream>
 #include <system_error>
 #include <utility>
 #include <unistd.h>
@@ -975,6 +978,17 @@ public:
             fclose(fp);
     }
 
+    void save_map_on_exit()
+    {
+        if (localization_enabled_)
+            return;
+
+        auto response = std::make_shared<std_srvs::srv::Trigger::Response>();
+        map_save_callback(nullptr, response);
+        if (!response->success)
+            RCLCPP_WARN(this->get_logger(), "Automatic map save skipped or failed: %s", response->message.c_str());
+    }
+
 private:
     void configure_localization()
     {
@@ -1401,7 +1415,38 @@ private:
             if (cloud.empty())
                 throw std::runtime_error("Map processing produced an empty cloud");
 
-            const auto destination = std::filesystem::absolute(map_file_path);
+            const auto configured_path = std::filesystem::absolute(map_file_path);
+            const auto directory = configured_path.parent_path();
+            const auto extension = configured_path.extension().empty() ? ".pcd" : configured_path.extension().string();
+            const auto prefix = configured_path.stem().string();
+            unsigned int next_index = 1;
+            if (std::filesystem::exists(directory))
+            {
+                for (const auto &entry : std::filesystem::directory_iterator(directory))
+                {
+                    const auto filename = entry.path().filename().string();
+                    const auto numbered_prefix = prefix + "_";
+                    if (!entry.is_regular_file() || filename.rfind(numbered_prefix, 0) != 0 ||
+                        entry.path().extension() != extension)
+                        continue;
+                    const auto number = filename.substr(numbered_prefix.size(),
+                        filename.size() - numbered_prefix.size() - extension.size());
+                    if (number.size() < 2 || !std::all_of(number.begin(), number.end(),
+                        [](unsigned char ch) { return std::isdigit(ch); }))
+                        continue;
+                    try
+                    {
+                        next_index = std::max(next_index, static_cast<unsigned int>(std::stoul(number) + 1));
+                    }
+                    catch (const std::exception &)
+                    {
+                        // Ignore numbered files whose index is outside the supported integer range.
+                    }
+                }
+            }
+            std::ostringstream numbered_name;
+            numbered_name << prefix << '_' << std::setw(2) << std::setfill('0') << next_index << extension;
+            const auto destination = directory / numbered_name.str();
             std::filesystem::create_directories(destination.parent_path());
 
             for (auto &point : cloud)
@@ -1512,6 +1557,9 @@ int main(int argc, char** argv)
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
     executor.add_node(node);
     executor.spin();
+
+    if (node)
+        node->save_map_on_exit();
 
     if (rclcpp::ok())
         rclcpp::shutdown();
