@@ -39,6 +39,14 @@
 #include <fstream>
 #include <csignal>
 #include <chrono>
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
 #include <unistd.h>
 #include <so3_math.h>
 #include <rclcpp/rclcpp.hpp>
@@ -47,18 +55,26 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <pcl_conversions/pcl_conversions.h>
+#include <pcl/common/transforms.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <tf2/exceptions.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include "preprocess.h"
+#include "mapping_backend.hpp"
 #include <ikd-Tree/ikd_Tree.h>
 
 #define INIT_TIME           (0.1)
@@ -91,7 +107,7 @@ double gyr_cov = 0.1, acc_cov = 0.1, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
 double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
 int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0, publish_count = 0;
-int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidNum = 0, pcd_save_interval = -1, pcd_index = 0;
+int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidNum = 0;
 bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
@@ -482,8 +498,6 @@ void map_incremental()
     kdtree_incremental_time = omp_get_wtime() - st_time;
 }
 
-PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
-PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
 void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
 {
     if(scan_pub_en)
@@ -508,37 +522,6 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         publish_count -= PUBFRAME_PERIOD;
     }
 
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. noted that pcd save will influence the real-time performences **/
-    /*
-    if (pcd_save_en)
-    {
-        int size = feats_undistort->points.size();
-        PointCloudXYZI::Ptr laserCloudWorld( \
-                        new PointCloudXYZI(size, 1));
-
-        for (int i = 0; i < size; i++)
-        {
-            RGBpointBodyToWorld(&feats_undistort->points[i], \
-                                &laserCloudWorld->points[i]);
-        }
-        *pcl_wait_save += *laserCloudWorld;
-
-        static int scan_wait_num = 0;
-        scan_wait_num ++;
-        if (pcl_wait_save->size() > 0 && pcd_save_interval > 0  && scan_wait_num >= pcd_save_interval)
-        {
-            pcd_index ++;
-            string all_points_dir(string(string(ROOT_DIR) + "PCD/scans_") + to_string(pcd_index) + string(".pcd"));
-            pcl::PCDWriter pcd_writer;
-            cout << "current scan saved to /PCD/" << all_points_dir << endl;
-            pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-            pcl_wait_save->clear();
-            scan_wait_num = 0;
-        }
-    }
-    */
 }
 
 void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
@@ -574,40 +557,6 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
     laserCloudFullRes3.header.stamp = get_ros_time(lidar_end_time);
     laserCloudFullRes3.header.frame_id = "camera_init";
     pubLaserCloudEffect->publish(laserCloudFullRes3);
-}
-
-void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap)
-{
-    PointCloudXYZI::Ptr laserCloudFullRes(dense_pub_en ? feats_undistort : feats_down_body);
-    int size = laserCloudFullRes->points.size();
-    PointCloudXYZI::Ptr laserCloudWorld( \
-                    new PointCloudXYZI(size, 1));
-
-    for (int i = 0; i < size; i++)
-    {
-        RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
-                            &laserCloudWorld->points[i]);
-    }
-    *pcl_wait_pub += *laserCloudWorld;
-
-    sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
-    // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
-    laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudmsg.header.frame_id = "camera_init";
-    pubLaserCloudMap->publish(laserCloudmsg);
-
-    // sensor_msgs::msg::PointCloud2 laserCloudMap;
-    // pcl::toROSMsg(*featsFromMap, laserCloudMap);
-    // laserCloudMap.header.stamp = get_ros_time(lidar_end_time);
-    // laserCloudMap.header.frame_id = "camera_init";
-    // pubLaserCloudMap->publish(laserCloudMap);
-}
-
-void save_to_pcd()
-{
-    pcl::PCDWriter pcd_writer;
-    pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
 }
 
 template<typename T>
@@ -803,7 +752,11 @@ public:
         this->declare_parameter<bool>("publish.dense_publish_en", true);
         this->declare_parameter<bool>("publish.scan_bodyframe_pub_en", true);
         this->declare_parameter<int>("max_iteration", 4);
-        this->declare_parameter<string>("map_file_path", "");
+        const auto default_map_path = (std::filesystem::path(ROOT_DIR) / ".." / "map" / "map.pcd").lexically_normal();
+        map_file_path = this->declare_parameter<string>("map_file_path", default_map_path.string());
+        localization_enabled_ = this->declare_parameter<bool>("localization.enabled", false);
+        if (localization_enabled_)
+            configure_localization();
         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
         this->declare_parameter<string>("common.imu_topic", "/livox/imu");
         this->declare_parameter<bool>("common.time_sync_en", false);
@@ -828,7 +781,57 @@ public:
         this->declare_parameter<bool>("runtime_pos_log_enable", false);
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
-        this->declare_parameter<int>("pcd_save.interval", -1);
+        map_scan_interval_ = this->declare_parameter<int>("pcd_save.accumulate_every_n_scans", 3);
+        if (map_scan_interval_ < 1)
+        {
+            throw std::invalid_argument("pcd_save.accumulate_every_n_scans must be at least 1");
+        }
+        const auto map_voxel_size = this->declare_parameter<double>("pcd_save.voxel_size", 0.10);
+        if (!std::isfinite(map_voxel_size) || map_voxel_size <= 0.0)
+        {
+            throw std::invalid_argument("pcd_save.voxel_size must be finite and positive");
+        }
+        map_scan_filter_.setLeafSize(map_voxel_size, map_voxel_size, map_voxel_size);
+        const auto min_range = this->declare_parameter<double>("pcd_save.min_horizontal_range", 0.50);
+        if (!std::isfinite(min_range) || min_range < 0.0)
+        {
+            throw std::invalid_argument("pcd_save.min_horizontal_range must be finite and nonnegative");
+        }
+        map_min_range_squared_ = min_range * min_range;
+
+        auto &backend = map_backend_options_;
+        backend.loop_closure = this->declare_parameter<bool>("pcd_save.loop_closure", true);
+        backend.loop_search_radius = this->declare_parameter<double>("pcd_save.loop_search_radius", 3.0);
+        backend.loop_min_separation = this->declare_parameter<double>("pcd_save.loop_min_separation", 8.0);
+        backend.remove_dynamic = this->declare_parameter<bool>("pcd_save.remove_dynamic", true);
+        backend.free_space_voxel_size = this->declare_parameter<double>("pcd_save.free_space_voxel_size", 0.20);
+        backend.ray_max_range = this->declare_parameter<double>("pcd_save.ray_max_range", 30.0);
+        backend.min_free_observations = this->declare_parameter<int>("pcd_save.min_free_observations", 3);
+        if (!std::isfinite(backend.loop_search_radius) || backend.loop_search_radius <= 0.0 ||
+            !std::isfinite(backend.loop_min_separation) || backend.loop_min_separation <= 0.0 ||
+            !std::isfinite(backend.free_space_voxel_size) || backend.free_space_voxel_size <= 0.0 ||
+            !std::isfinite(backend.ray_max_range) || backend.ray_max_range <= 2.0 * backend.free_space_voxel_size ||
+            backend.min_free_observations < 1)
+        {
+            throw std::invalid_argument("Invalid pcd_save loop search or free-space settings");
+        }
+
+        const auto crop_enabled = this->declare_parameter<bool>("pcd_save.rear_crop_enabled", false);
+        crop_frame_ = this->declare_parameter<string>("pcd_save.rear_crop_frame", "base_footprint");
+        lidar_frame_ = this->declare_parameter<string>("pcd_save.lidar_frame", "livox_frame");
+        const auto sector = this->declare_parameter<double>("pcd_save.filter_sector_deg", 90.0);
+        crop_height_ = this->declare_parameter<double>("pcd_save.rear_crop_max_height", 1.8);
+        if (!std::isfinite(sector) || sector < 0.0 || sector > 360.0 || !std::isfinite(crop_height_) ||
+            (crop_enabled && (crop_frame_.empty() || lidar_frame_.empty())))
+        {
+            throw std::invalid_argument("Invalid pcd_save rear crop settings");
+        }
+        crop_yaw_threshold_ = (180.0 - sector / 2.0) * M_PI / 180.0;
+        if (!localization_enabled_ && crop_enabled && sector > 0.0)
+        {
+            crop_tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+            crop_tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*crop_tf_buffer_);
+        }
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
 
@@ -839,7 +842,6 @@ public:
         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
         this->get_parameter_or<bool>("publish.scan_bodyframe_pub_en", scan_body_pub_en, true);
         this->get_parameter_or<int>("max_iteration", NUM_MAX_ITERATIONS, 4);
-        this->get_parameter_or<string>("map_file_path", map_file_path, "");
         this->get_parameter_or<string>("common.lid_topic", lid_topic, "/livox/lidar");
         this->get_parameter_or<string>("common.imu_topic", imu_topic,"/livox/imu");
         this->get_parameter_or<bool>("common.time_sync_en", time_sync_en, false);
@@ -864,7 +866,6 @@ public:
         this->get_parameter_or<bool>("runtime_pos_log_enable", runtime_pos_log, 0);
         this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, true);
         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
-        this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
 
@@ -940,7 +941,21 @@ public:
         auto map_period_ms = std::chrono::milliseconds(static_cast<int64_t>(1000.0));
         map_pub_timer_ = rclcpp::create_timer(this, this->get_clock(), map_period_ms, std::bind(&LaserMappingNode::map_publish_callback, this));
 
-        map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save", std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2));
+        if (localization_enabled_)
+        {
+            map_tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
+            localization_status_pub_ = this->create_publisher<std_msgs::msg::String>(
+                "/localization/status", rclcpp::QoS(1).transient_local());
+            localization_pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("/localization/pose", 10);
+            set_localization_status("waiting_for_initial_alignment");
+        }
+        else
+        {
+            map_save_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+            map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save",
+                std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2),
+                rmw_qos_profile_services_default, map_save_group_);
+        }
 
         RCLCPP_INFO(this->get_logger(), "Node init finished.");
     }
@@ -949,10 +964,138 @@ public:
     {
         fout_out.close();
         fout_pre.close();
-        fclose(fp);
+        if (fp)
+            fclose(fp);
     }
 
 private:
+    void configure_localization()
+    {
+        localization_frame_ = this->declare_parameter<string>("localization.map_frame", "map");
+        const auto voxel_size = this->declare_parameter<double>("localization.map_voxel_size", 0.20);
+        initial_map_radius_ = this->declare_parameter<double>("localization.initial_map_radius", 25.0);
+        initial_min_overlap_ = this->declare_parameter<double>("localization.initial_min_overlap", 0.35);
+        min_effective_points_ = this->declare_parameter<int>("localization.min_effective_points", 15);
+        min_match_ratio_ = this->declare_parameter<double>("localization.min_match_ratio", 0.15);
+        max_mean_residual_ = this->declare_parameter<double>("localization.max_mean_residual", 0.12);
+        if (localization_frame_.empty() || localization_frame_ == "body" || localization_frame_ == "camera_init" ||
+            !std::isfinite(voxel_size) || voxel_size <= 0.0 ||
+            !std::isfinite(initial_map_radius_) || initial_map_radius_ <= 3.0 ||
+            !std::isfinite(initial_min_overlap_) || initial_min_overlap_ <= 0.0 || initial_min_overlap_ > 1.0 ||
+            min_effective_points_ < 6 || !std::isfinite(min_match_ratio_) || min_match_ratio_ <= 0.0 || min_match_ratio_ > 1.0 ||
+            !std::isfinite(max_mean_residual_) || max_mean_residual_ <= 0.0)
+            throw std::invalid_argument("Invalid fixed-map localization settings");
+
+        prior_map_ = fast_lio_map::load_prior_map(map_file_path, voxel_size);
+        RCLCPP_INFO(this->get_logger(), "Loaded localization map %s with %zu points", map_file_path.c_str(), prior_map_.cloud->size());
+    }
+
+    void set_localization_status(const string &status)
+    {
+        if (status == localization_status_)
+            return;
+        localization_status_ = status;
+        std_msgs::msg::String message;
+        message.data = status;
+        localization_status_pub_->publish(message);
+        RCLCPP_INFO(this->get_logger(), "Localization: %s", status.c_str());
+    }
+
+    void initialize_fixed_map()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_alignment_attempt_)
+            return;
+        next_alignment_attempt_ = now + std::chrono::seconds(1);
+
+        Eigen::Isometry3d odom_from_lidar = Eigen::Isometry3d::Identity();
+        odom_from_lidar.linear() = (state_point.rot * state_point.offset_R_L_I).toRotationMatrix();
+        odom_from_lidar.translation() = pos_lid;
+        try
+        {
+            const auto alignment = fast_lio_map::align_to_prior(prior_map_, feats_undistort,
+                odom_from_lidar, state_point.grav.vec, initial_map_radius_, initial_min_overlap_);
+            if (!alignment)
+            {
+                set_localization_status("initial_alignment_failed");
+                return;
+            }
+            // Express the fixed map in the filter's native frame to keep IMU state and covariance consistent.
+            PointCloudXYZI prior_in_odom;
+            const Eigen::Matrix4f transform = alignment->inverse().matrix().cast<float>();
+            pcl::transformPointCloud(*prior_map_.cloud, prior_in_odom, transform);
+            ikdtree.Build(std::move(prior_in_odom.points));
+            map_from_odom_ = *alignment;
+            prior_aligned_ = true;
+
+            geometry_msgs::msg::TransformStamped tf;
+            tf.header.stamp = get_ros_time(lidar_end_time);
+            tf.header.frame_id = localization_frame_;
+            tf.child_frame_id = "camera_init";
+            const auto &p = map_from_odom_.translation();
+            const Eigen::Quaterniond q(map_from_odom_.rotation());
+            tf.transform.translation.x = p.x();
+            tf.transform.translation.y = p.y();
+            tf.transform.translation.z = p.z();
+            tf.transform.rotation.x = q.x();
+            tf.transform.rotation.y = q.y();
+            tf.transform.rotation.z = q.z();
+            tf.transform.rotation.w = q.w();
+            map_tf_broadcaster_->sendTransform(tf);
+            set_localization_status("aligned");
+        }
+        catch (const std::exception &error)
+        {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "Initial map alignment failed: %s", error.what());
+            set_localization_status("initial_alignment_failed");
+        }
+    }
+
+    bool update_filter(double &solve_H_time)
+    {
+        if (!localization_enabled_)
+        {
+            kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            return true;
+        }
+
+        auto predicted_covariance = kf.get_P();
+        effct_feat_num = 0;
+        res_mean_last = std::numeric_limits<double>::infinity();
+        kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+        const auto estimate = kf.get_x();
+        const double match_ratio = static_cast<double>(effct_feat_num) / feats_down_size;
+        if (effct_feat_num >= min_effective_points_ && match_ratio >= min_match_ratio_ &&
+            res_mean_last <= max_mean_residual_ && estimate.pos.allFinite() && estimate.rot.coeffs().allFinite() &&
+            kf.get_P().allFinite())
+            return true;
+
+        kf.change_x(state_point);
+        kf.change_P(predicted_covariance);
+        set_localization_status("tracking_lost");
+        return false;
+    }
+
+    void publish_localization_pose()
+    {
+        geometry_msgs::msg::PoseStamped pose;
+        pose.header.stamp = get_ros_time(lidar_end_time);
+        pose.header.frame_id = localization_frame_;
+        const V3D position = map_from_odom_ * state_point.pos;
+        const Eigen::Quaterniond orientation(map_from_odom_.rotation() * state_point.rot.toRotationMatrix());
+        pose.pose.position.x = position.x();
+        pose.pose.position.y = position.y();
+        pose.pose.position.z = position.z();
+        pose.pose.orientation.x = orientation.x();
+        pose.pose.orientation.y = orientation.y();
+        pose.pose.orientation.z = orientation.z();
+        pose.pose.orientation.w = orientation.w();
+        localization_pose_pub_->publish(pose);
+        last_localization_update_ = std::chrono::steady_clock::now();
+        set_localization_status("tracking");
+    }
+
     void timer_callback()
     {
         if(sync_packages(Measures))
@@ -978,16 +1121,26 @@ private:
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
-            if (feats_undistort->empty() || (feats_undistort == NULL))
+            if (!feats_undistort || feats_undistort->empty())
             {
-                RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
+                if (localization_enabled_ && prior_aligned_)
+                    set_localization_status("tracking_lost");
+                else if (!localization_enabled_)
+                    RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
+                return;
+            }
+
+            if (localization_enabled_ && !prior_aligned_)
+            {
+                initialize_fixed_map();
                 return;
             }
 
             flg_EKF_inited = (Measures.lidar_beg_time - first_lidar_time) < INIT_TIME ? \
                             false : true;
             /*** Segment the map in lidar FOV ***/
-            lasermap_fov_segment();
+            if (!localization_enabled_)
+                lasermap_fov_segment();
 
             /*** downsample the feature points in a scan ***/
             downSizeFilterSurf.setInputCloud(feats_undistort);
@@ -995,7 +1148,7 @@ private:
             t1 = omp_get_wtime();
             feats_down_size = feats_down_body->points.size();
             /*** initialize the map kdtree ***/
-            if(ikdtree.Root_Node == nullptr)
+            if (!localization_enabled_ && ikdtree.Root_Node == nullptr)
             {
                 RCLCPP_INFO(this->get_logger(), "Initialize the map kdtree");
                 if(feats_down_size > 5)
@@ -1007,6 +1160,12 @@ private:
                         pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
                     }
                     ikdtree.Build(feats_down_world->points);
+                    std::lock_guard<std::mutex> lock(map_mutex_);
+                    map_from_world_ = Eigen::Quaterniond::FromTwoVectors(
+                        -state_point.grav.vec, V3D::UnitZ()).cast<float>();
+                    first_lidar_origin_ = pos_lid.cast<float>();
+                    first_lidar_orientation_ = Eigen::Quaternionf(
+                        (state_point.rot * state_point.offset_R_L_I).toRotationMatrix().cast<float>());
                 }
                 return;
             }
@@ -1018,6 +1177,8 @@ private:
             /*** ICP and iterated Kalman filter update ***/
             if (feats_down_size < 5)
             {
+                if (localization_enabled_)
+                    set_localization_status("tracking_lost");
                 RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
                 return;
             }
@@ -1047,7 +1208,8 @@ private:
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
-            kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            if (!update_filter(solve_H_time))
+                return;
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
@@ -1060,10 +1222,16 @@ private:
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
+            if (localization_enabled_)
+                publish_localization_pose();
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
-            map_incremental();
+            if (!localization_enabled_)
+            {
+                map_incremental();
+                accumulate_map();
+            }
             t5 = omp_get_wtime();
             
             /******* Publish points *******/
@@ -1071,7 +1239,6 @@ private:
             if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
-            // if (map_pub_en) publish_map(pubLaserCloudMap_);
 
             /*** Debug variables ***/
             if (runtime_pos_log)
@@ -1100,29 +1267,166 @@ private:
                 ext_euler = SO3ToEuler(state_point.offset_R_L_I);
                 fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " " << euler_cur.transpose() << " " << state_point.pos.transpose()<< " " << ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<<" "<< state_point.vel.transpose() \
                 <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<<" "<<feats_undistort->points.size()<<endl;
-                dump_lio_state_to_log(fp);
+                if (fp)
+                    dump_lio_state_to_log(fp);
             }
         }
+        else if (localization_enabled_ && localization_status_ == "tracking" &&
+            std::chrono::steady_clock::now() - last_localization_update_ > std::chrono::seconds(1))
+        {
+            set_localization_status("tracking_lost");
+        }
+    }
+
+    void accumulate_map()
+    {
+        if (!pcd_save_en && !map_pub_en)
+            return;
+
+        if (++scans_since_map_sample_ < map_scan_interval_)
+            return;
+        scans_since_map_sample_ = 0;
+
+        Eigen::Isometry3d crop_from_lidar = Eigen::Isometry3d::Identity();
+        bool crop = false;
+        if (crop_tf_buffer_)
+        {
+            try
+            {
+                const auto transform = crop_tf_buffer_->lookupTransform(
+                    crop_frame_, lidar_frame_, rclcpp::Time(get_ros_time(lidar_end_time), this->get_clock()->get_clock_type()));
+                const auto &q = transform.transform.rotation;
+                const auto &t = transform.transform.translation;
+                crop_from_lidar.linear() = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+                crop_from_lidar.translation() = V3D(t.x, t.y, t.z);
+                crop = crop_from_lidar.matrix().allFinite();
+            }
+            catch (const tf2::TransformException &error)
+            {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                    "Skipping rear crop without %s <- %s TF: %s", crop_frame_.c_str(), lidar_frame_.c_str(), error.what());
+            }
+        }
+
+        map_scan_filter_.setInputCloud(feats_undistort);
+        auto scan = pcl::make_shared<PointCloudXYZI>();
+        map_scan_filter_.filter(*scan);
+        scan->points.erase(std::remove_if(scan->points.begin(), scan->points.end(), [&](const PointType &point) {
+            if (!point.getVector3fMap().allFinite() || point.x * point.x + point.y * point.y < map_min_range_squared_)
+                return true;
+            if (!crop)
+                return false;
+            const V3D body_point = crop_from_lidar * point.getVector3fMap().cast<double>();
+            return body_point.z() < crop_height_ && std::abs(std::atan2(body_point.y(), body_point.x())) > crop_yaw_threshold_;
+        }), scan->points.end());
+        scan->width = scan->size();
+        scan->height = 1;
+        if (scan->empty())
+            return;
+
+        Eigen::Isometry3d world_from_lidar = Eigen::Isometry3d::Identity();
+        world_from_lidar.linear() = (state_point.rot * state_point.offset_R_L_I).toRotationMatrix();
+        world_from_lidar.translation() = pos_lid;
+        if (!world_from_lidar.matrix().allFinite() || !std::isfinite(lidar_end_time))
+            return;
+
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        if (map_keyframes_.empty() || lidar_end_time > map_keyframes_.back().stamp)
+            map_keyframes_.push_back({scan, world_from_lidar, lidar_end_time});
     }
 
     void map_publish_callback()
     {
-        if (map_pub_en) publish_map(pubLaserCloudMap_);
-    }
+        if (!map_pub_en || pubLaserCloudMap_->get_subscription_count() == 0)
+            return;
 
-    void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
-    {
-        RCLCPP_INFO(this->get_logger(), "Saving map to %s...", map_file_path.c_str());
-        if (pcd_save_en)
+        sensor_msgs::msg::PointCloud2 message;
+        if (localization_enabled_)
         {
-            save_to_pcd();
-            res->success = true;
-            res->message = "Map saved.";
+            pcl::toROSMsg(*prior_map_.cloud, message);
+            message.header.stamp = this->get_clock()->now();
+            message.header.frame_id = localization_frame_;
         }
         else
         {
-            res->success = false;
-            res->message = "Map save disabled.";
+            if (map_keyframes_.empty())
+                return;
+            pcl::toROSMsg(fast_lio_map::assemble_map(map_keyframes_), message);
+            message.header.stamp = get_ros_time(lidar_end_time);
+            message.header.frame_id = "camera_init";
+        }
+        pubLaserCloudMap_->publish(message);
+    }
+
+    void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr,
+                           std_srvs::srv::Trigger::Response::SharedPtr res)
+    {
+        if (!pcd_save_en || map_file_path.empty())
+        {
+            res->message = !pcd_save_en ? "Map save disabled." : "Set map_file_path before saving.";
+            return;
+        }
+
+        std::filesystem::path temporary_path;
+        try
+        {
+            std::vector<fast_lio_map::Keyframe> frames;
+            Eigen::Quaternionf map_from_world;
+            Eigen::Vector3f first_lidar_origin;
+            Eigen::Quaternionf first_lidar_orientation;
+            {
+                std::lock_guard<std::mutex> lock(map_mutex_);
+                frames = map_keyframes_;
+                map_from_world = map_from_world_;
+                first_lidar_origin = first_lidar_origin_;
+                first_lidar_orientation = first_lidar_orientation_;
+            }
+            if (frames.empty())
+            {
+                res->message = "Map has no keyframes yet.";
+                return;
+            }
+
+            const auto frame_count = frames.size();
+            RCLCPP_INFO(this->get_logger(), "Building map from %zu keyframes", frame_count);
+            auto result = fast_lio_map::build_map(std::move(frames), map_backend_options_);
+            auto &cloud = result.cloud;
+            if (cloud.empty())
+                throw std::runtime_error("Map processing produced an empty cloud");
+
+            const auto destination = std::filesystem::absolute(map_file_path);
+            std::filesystem::create_directories(destination.parent_path());
+
+            for (auto &point : cloud)
+                point.getVector3fMap() = map_from_world * point.getVector3fMap();
+            cloud.sensor_origin_.head<3>() = map_from_world * first_lidar_origin;
+            cloud.sensor_orientation_ = map_from_world * first_lidar_orientation;
+
+            std::string temporary_name = destination.string() + ".tmp.XXXXXX";
+            const int fd = mkstemp(temporary_name.data());
+            if (fd == -1)
+                throw std::system_error(errno, std::generic_category(), "create temporary PCD");
+            close(fd);
+            temporary_path = temporary_name;
+
+            if (pcl::io::savePCDFileBinary(temporary_path.string(), cloud) != 0)
+                throw std::runtime_error("PCD writer failed");
+            std::filesystem::rename(temporary_path, destination);
+            res->success = true;
+            res->message = "Saved " + std::to_string(cloud.size()) + " points from " + std::to_string(frame_count) +
+                " keyframes to " + destination.string() + " (" + std::to_string(result.loop_count) +
+                " loop closures, " + std::to_string(result.removed_points) + " points removed)";
+            RCLCPP_INFO(this->get_logger(), "%s", res->message.c_str());
+        }
+        catch (const std::exception &error)
+        {
+            if (!temporary_path.empty())
+            {
+                std::error_code cleanup_error;
+                std::filesystem::remove(temporary_path, cleanup_error);
+            }
+            res->message = "Failed to save map to " + map_file_path + ": " + error.what();
+            RCLCPP_ERROR(this->get_logger(), "%s", res->message.c_str());
         }
     }
 
@@ -1140,7 +1444,36 @@ private:
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr map_pub_timer_;
+    rclcpp::CallbackGroup::SharedPtr map_save_group_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
+
+    bool localization_enabled_ = false;
+    bool prior_aligned_ = false;
+    fast_lio_map::PriorMap prior_map_;
+    Eigen::Isometry3d map_from_odom_ = Eigen::Isometry3d::Identity();
+    std::chrono::steady_clock::time_point next_alignment_attempt_ = std::chrono::steady_clock::time_point::min();
+    std::chrono::steady_clock::time_point last_localization_update_;
+    string localization_frame_, localization_status_;
+    double initial_map_radius_, initial_min_overlap_, min_match_ratio_, max_mean_residual_;
+    int min_effective_points_;
+    std::unique_ptr<tf2_ros::StaticTransformBroadcaster> map_tf_broadcaster_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr localization_status_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr localization_pose_pub_;
+
+    int map_scan_interval_;
+    int scans_since_map_sample_ = 0;
+    double map_min_range_squared_;
+    pcl::VoxelGrid<PointType> map_scan_filter_;
+    std::mutex map_mutex_;
+    std::vector<fast_lio_map::Keyframe> map_keyframes_;
+    fast_lio_map::Options map_backend_options_;
+    Eigen::Quaternionf map_from_world_ = Eigen::Quaternionf::Identity();
+    Eigen::Vector3f first_lidar_origin_ = Eigen::Vector3f::Zero();
+    Eigen::Quaternionf first_lidar_orientation_ = Eigen::Quaternionf::Identity();
+    std::unique_ptr<tf2_ros::Buffer> crop_tf_buffer_;
+    std::unique_ptr<tf2_ros::TransformListener> crop_tf_listener_;
+    string crop_frame_, lidar_frame_;
+    double crop_yaw_threshold_, crop_height_;
 
     bool effect_pub_en = false, map_pub_en = false;
     int effect_feat_num = 0, frame_num = 0;
@@ -1148,7 +1481,7 @@ private:
     bool flg_EKF_converged, EKF_stop_flg = 0;
     double epsi[23] = {0.001};
 
-    FILE *fp;
+    FILE *fp = nullptr;
     ofstream fout_pre, fout_out, fout_dbg;
 };
 
@@ -1158,22 +1491,23 @@ int main(int argc, char** argv)
 
     signal(SIGINT, SigHandle);
 
-    rclcpp::spin(std::make_shared<LaserMappingNode>());
+    std::shared_ptr<LaserMappingNode> node;
+    try
+    {
+        node = std::make_shared<LaserMappingNode>();
+    }
+    catch (const std::exception &error)
+    {
+        RCLCPP_FATAL(rclcpp::get_logger("laser_mapping"), "%s", error.what());
+        rclcpp::shutdown();
+        return EXIT_FAILURE;
+    }
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+    executor.add_node(node);
+    executor.spin();
 
     if (rclcpp::ok())
         rclcpp::shutdown();
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. pcd save will largely influence the real-time performences **/
-    if (pcl_wait_save->size() > 0 && pcd_save_en)
-    {
-        string file_name = string("scans.pcd");
-        string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
-        pcl::PCDWriter pcd_writer;
-        cout << "current scan saved to /PCD/" << file_name<<endl;
-        pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-    }
-
     if (runtime_pos_log)
     {
         vector<double> t, s_vec, s_vec2, s_vec3, s_vec4, s_vec5, s_vec6, s_vec7;    

@@ -3,11 +3,27 @@ import os.path
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, Shutdown
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch.conditions import IfCondition
 
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def launch_mapping(context):
+    localization_mode = IfCondition(LaunchConfiguration('localization_mode')).evaluate(context)
+    parameters = [
+        PathJoinSubstitution([LaunchConfiguration('config_path'), LaunchConfiguration('config_file')]),
+        {'use_sim_time': LaunchConfiguration('use_sim_time')},
+        {'localization.enabled': localization_mode},
+    ]
+    map_file_path = LaunchConfiguration('map_file_path').perform(context)
+    if map_file_path:
+        parameters.append({'map_file_path': ParameterValue(map_file_path, value_type=str)})
+    on_exit = Shutdown(reason='FAST-LIO localization exited') if localization_mode else None
+    return [Node(package='fast_lio', executable='fastlio_mapping', parameters=parameters,
+                 output='screen', on_exit=on_exit)]
 
 
 def generate_launch_description():
@@ -16,9 +32,6 @@ def generate_launch_description():
     default_rviz_config_path = os.path.join(
         package_path, 'rviz', 'fastlio.rviz')
 
-    use_sim_time = LaunchConfiguration('use_sim_time')
-    config_path = LaunchConfiguration('config_path')
-    config_file = LaunchConfiguration('config_file')
     rviz_use = LaunchConfiguration('rviz')
     rviz_cfg = LaunchConfiguration('rviz_cfg')
 
@@ -34,6 +47,14 @@ def generate_launch_description():
         'config_file', default_value='mid360.yaml',
         description='Config file'
     )
+    declare_map_file_path_cmd = DeclareLaunchArgument(
+        'map_file_path', default_value='',
+        description='PCD to load in localization mode, or output path for /map_save.'
+    )
+    declare_localization_mode_cmd = DeclareLaunchArgument(
+        'localization_mode', default_value='false',
+        description='Track against a saved point cloud map.'
+    )
     declare_rviz_cmd = DeclareLaunchArgument(
         'rviz', default_value='true',
         description='Use RViz to monitor results'
@@ -43,13 +64,6 @@ def generate_launch_description():
         description='RViz config file path'
     )
 
-    fast_lio_node = Node(
-        package='fast_lio',
-        executable='fastlio_mapping',
-        parameters=[PathJoinSubstitution([config_path, config_file]),
-                    {'use_sim_time': use_sim_time}],
-        output='screen'
-    )
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
@@ -61,10 +75,12 @@ def generate_launch_description():
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_config_path_cmd)
     ld.add_action(decalre_config_file_cmd)
+    ld.add_action(declare_map_file_path_cmd)
+    ld.add_action(declare_localization_mode_cmd)
     ld.add_action(declare_rviz_cmd)
     ld.add_action(declare_rviz_config_path_cmd)
 
-    ld.add_action(fast_lio_node)
+    ld.add_action(OpaqueFunction(function=launch_mapping))
     ld.add_action(rviz_node)
 
     return ld

@@ -7,7 +7,7 @@
         filter_size_map: 0.5
         cube_side_length: 1000.0
         runtime_pos_log_enable: false
-        map_file_path: "./test.pcd"
+        # map_file_path defaults to localization/map/map.pcd in the source checkout.
 
         common:
             lid_topic:  "/livox/lidar"
@@ -44,7 +44,30 @@
             dense_publish_en: false      # false: low down the points number in a global-frame point clouds scan.
             scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
 
+        localization:
+            enabled: false
+            map_frame: "map"
+            map_voxel_size: 0.20         # resolution of the fixed registration map in meters
+            initial_map_radius: 25.0     # crop the saved map around the PCD VIEWPOINT
+            initial_min_overlap: 0.35
+            min_effective_points: 15
+            min_match_ratio: 0.15
+            max_mean_residual: 0.12      # meters
+
         pcd_save:
             pcd_save_en: true
-            interval: -1                 # how many LiDAR frames saved in each pcd file; 
-                                        # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+            accumulate_every_n_scans: 3  # sample one in N processed scans for the map
+            voxel_size: 0.10             # per-scan voxel size in meters
+            min_horizontal_range: 0.50   # exclude near-field points from the saved map
+            loop_closure: true
+            loop_search_radius: 3.0
+            loop_min_separation: 8.0     # seconds between loop candidates
+            remove_dynamic: true
+            free_space_voxel_size: 0.20
+            ray_max_range: 30.0          # free-space evidence range, in meters
+            min_free_observations: 3     # distinct scans observing a voxel as free
+            rear_crop_enabled: false
+            rear_crop_frame: "base_footprint"
+            lidar_frame: "livox_frame"
+            filter_sector_deg: 90.0      # full rear sector width, centered at 180 degrees
+            rear_crop_max_height: 1.8    # meters in rear_crop_frame
