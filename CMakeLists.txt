@@ -51,7 +51,7 @@ find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
-find_package(livox_ros_driver2 REQUIRED)
+find_package(custom_msg REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 set(dependencies
@@ -64,7 +64,7 @@ set(dependencies
   tf2
   tf2_ros
   pcl_conversions
-  livox_ros_driver2
+  custom_msg
 )
 
 # Thirdparty libraries
