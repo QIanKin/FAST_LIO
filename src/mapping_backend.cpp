@@ -342,8 +342,7 @@ PriorMap load_prior_map(const std::string &path, double voxel_size)
     pcl::PCLPointCloud2 blob;
     Eigen::Vector4f origin = Eigen::Vector4f::Zero();
     Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
-    int version = 0;
-    if (path.empty() || pcl::io::loadPCDFile(path, blob, origin, orientation, version) < 0)
+    if (path.empty() || pcl::io::loadPCDFile(path, blob, origin, orientation) < 0)
         throw std::runtime_error("Cannot read localization PCD: " + path);
 
     for (const auto *axis : {"x", "y", "z"})
