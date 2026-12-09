@@ -24,7 +24,7 @@ source /home/robot/navapex_dobot/install/local_setup.bash
 ros2 launch fast_lio2_bridge rover_mapping.launch.py
 ```
 
-- 默认加载 [mid360.yaml](config/mid360.yaml)。Rover launch 自动启动越疆雷达驱动和 RViz2，并将 FAST-LIO 输入接到 `/livox_Lidar_node/xyz/pointcloud`（`custom_msg/msg/LivoxPointcloud`）和 `/livox_Lidar_node/imu/raw_data`（`sensor_msgs/msg/Imu`）。普通 SSH 时可加 `rviz:=false`。
+- 默认加载 [mid360.yaml](config/mid360.yaml)。Rover launch 自动启动越疆雷达驱动，并将 FAST-LIO 输入接到 `/livox_Lidar_node/xyz/pointcloud`（`custom_msg/msg/LivoxPointcloud`）和 `/livox_Lidar_node/imu/raw_data`（`sensor_msgs/msg/Imu`）。RViz 默认关闭，需要时加 `rviz:=true`。
 - 主要输出是 `/Odometry`、`/cloud_registered` 和 `/Laser_map`，里程计 TF 为 `camera_init → body`。
 - 建图时每处理 `pcd_save.accumulate_every_n_scans` 帧（默认 3）取一帧。复用 FAST-LIO 去畸变后的扫描，按 `pcd_save.voxel_size`（默认 0.10 m）降采样，剔除水平距离小于 `pcd_save.min_horizontal_range`（默认 0.50 m）的点，并缓存雷达坐标系点云和对应位姿。
 - `/map_save` 使用独立回调执行后端。先在里程计半径内找历史关键帧，经 GICP 和双向重叠验证后做位姿图优化，再用优化后的雷达位姿做射线清理。输出二进制 PCD，Z 轴向上。`VIEWPOINT` 记录初始雷达位姿，实时 `/Laser_map` 在 `camera_init` 显示按实时里程计拼接的预览。
