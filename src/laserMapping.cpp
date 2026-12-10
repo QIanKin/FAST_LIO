@@ -577,12 +577,24 @@ void set_posestamp(T & out)
     
 }
 
-void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped, std::unique_ptr<tf2_ros::TransformBroadcaster> & tf_br)
+void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped,
+                      std::unique_ptr<tf2_ros::TransformBroadcaster> & tf_br,
+                      const sensor_msgs::msg::Imu & scan_end_imu)
 {
     odomAftMapped.header.frame_id = "odom";
     odomAftMapped.child_frame_id = "body";
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
+    // Odometry twist is expressed in the IMU body frame.
+    const V3D linear = state_point.rot.conjugate() * state_point.vel;
+    const auto & gyro = scan_end_imu.angular_velocity;
+    const V3D angular = V3D(gyro.x, gyro.y, gyro.z) - state_point.bg;
+    odomAftMapped.twist.twist.linear.x = linear.x();
+    odomAftMapped.twist.twist.linear.y = linear.y();
+    odomAftMapped.twist.twist.linear.z = linear.z();
+    odomAftMapped.twist.twist.angular.x = angular.x();
+    odomAftMapped.twist.twist.angular.y = angular.y();
+    odomAftMapped.twist.twist.angular.z = angular.z();
     auto P = kf.get_P();
     for (int i = 0; i < 6; i ++)
     {
@@ -1002,6 +1014,8 @@ private:
             svd_time   = 0;
             t0 = omp_get_wtime();
 
+            if (Measures.imu.empty())
+                return;
             p_imu->Process(Measures, kf, feats_undistort);
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
@@ -1096,7 +1110,7 @@ private:
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
-            publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
+            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, *Measures.imu.back());
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
