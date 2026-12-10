@@ -17,6 +17,7 @@ def launch_mapping(context):
         PathJoinSubstitution([LaunchConfiguration('config_path'), LaunchConfiguration('config_file')]),
         {'use_sim_time': LaunchConfiguration('use_sim_time')},
         {'localization.enabled': localization_mode},
+        {'publish.odom_tf': ParameterValue(LaunchConfiguration('publish_odom_tf'), value_type=bool)},
     ]
     map_file_path = LaunchConfiguration('map_file_path').perform(context)
     if map_file_path:
@@ -55,6 +56,10 @@ def generate_launch_description():
         'localization_mode', default_value='false',
         description='Track against a saved point cloud map.'
     )
+    declare_publish_odom_tf_cmd = DeclareLaunchArgument(
+        'publish_odom_tf', default_value='true',
+        description='Publish FAST-LIO camera_init to body TF.'
+    )
     declare_rviz_cmd = DeclareLaunchArgument(
         'rviz', default_value='false',
         description='Use RViz to monitor results'
@@ -77,6 +82,7 @@ def generate_launch_description():
     ld.add_action(decalre_config_file_cmd)
     ld.add_action(declare_map_file_path_cmd)
     ld.add_action(declare_localization_mode_cmd)
+    ld.add_action(declare_publish_odom_tf_cmd)
     ld.add_action(declare_rviz_cmd)
     ld.add_action(declare_rviz_config_path_cmd)
 

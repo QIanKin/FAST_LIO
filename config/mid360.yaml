@@ -67,7 +67,7 @@
             ray_max_range: 30.0          # free-space evidence range, in meters
             min_free_observations: 3     # distinct scans observing a voxel as free
             rear_crop_enabled: false
-            rear_crop_frame: "base_footprint"
+            rear_crop_frame: "base_link"
             lidar_frame: "livox_frame"
             filter_sector_deg: 90.0      # full rear sector width, centered at 180 degrees
             rear_crop_max_height: 1.8    # meters in rear_crop_frame
