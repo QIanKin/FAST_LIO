@@ -57,7 +57,8 @@ double overlap(const Cloud &source, const Cloud::ConstPtr &target)
 }
 
 std::optional<Pose> register_scan(const Cloud::ConstPtr &source, const Cloud::ConstPtr &target,
-    const Pose &initial, double max_correspondence_distance, double max_fitness, Cloud &aligned)
+    const Pose &initial, double max_correspondence_distance, double max_fitness, Cloud &aligned,
+    int max_iterations = 40)
 {
     constexpr int neighbors = 15;
     if (source->size() < 40 || target->size() < 40)
@@ -68,7 +69,7 @@ std::optional<Pose> register_scan(const Cloud::ConstPtr &source, const Cloud::Co
     registration.setInputSource(source);
     registration.setInputTarget(target);
     registration.setMaxCorrespondenceDistance(max_correspondence_distance);
-    registration.setMaximumIterations(40);
+    registration.setMaximumIterations(max_iterations);
     registration.align(aligned, initial.matrix().cast<float>());
     if (!registration.hasConverged() || !registration.getFinalTransformation().allFinite())
         return std::nullopt;
@@ -339,6 +340,9 @@ Result build_map(std::vector<Keyframe> frames, const Options &options)
 
 PriorMap load_prior_map(const std::string &path, double voxel_size)
 {
+    if (!std::isfinite(voxel_size) || voxel_size <= 0.0)
+        throw std::invalid_argument("Localization PCD voxel size must be finite and positive");
+
     pcl::PCLPointCloud2 blob;
     Eigen::Vector4f origin = Eigen::Vector4f::Zero();
     Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
@@ -374,52 +378,51 @@ PriorMap load_prior_map(const std::string &path, double voxel_size)
     Pose start = Pose::Identity();
     start.translation() = origin.head<3>().cast<double>();
     start.linear() = orientation.normalized().toRotationMatrix().cast<double>();
-    return {reduced, start};
+    auto search = pcl::make_shared<pcl::KdTreeFLANN<Point>>();
+    search->setInputCloud(reduced);
+    return {reduced, start, search};
 }
 
-std::optional<Pose> align_to_prior(const PriorMap &map, const Cloud::ConstPtr &scan,
-    const Pose &odom_from_lidar, const Eigen::Vector3d &gravity, double radius, double min_overlap)
+std::optional<Pose> align_scan_to_prior(const PriorMap &map, const Cloud::ConstPtr &scan,
+    const Pose &map_from_body_guess, double radius, double min_overlap, bool initial_alignment,
+    int max_iterations)
 {
-    if (!gravity.allFinite() || gravity.norm() < 1e-6 || !odom_from_lidar.matrix().allFinite())
+    Point center{};
+    center.getVector3fMap() = map_from_body_guess.translation().cast<float>();
+    pcl::Indices indices;
+    std::vector<float> distances;
+    map.search->radiusSearch(center, radius, indices, distances);
+    if (indices.size() < 40)
         return std::nullopt;
 
-    // Keep IMU roll and pitch, and take the starting position and heading from the PCD VIEWPOINT.
-    const Eigen::Matrix3d level_from_lidar = Eigen::Quaterniond::FromTwoVectors(-gravity, Eigen::Vector3d::UnitZ())
-        .toRotationMatrix() * odom_from_lidar.rotation();
-    const auto heading = [](const Eigen::Matrix3d &rotation) {
-        return std::atan2(rotation(1, 0), rotation(0, 0));
-    };
-    Pose seed = map.start_pose;
-    seed.linear() = Eigen::AngleAxisd(heading(map.start_pose.rotation()) - heading(level_from_lidar),
-        Eigen::Vector3d::UnitZ()).toRotationMatrix() * level_from_lidar;
-
     auto local_map = pcl::make_shared<Cloud>();
-    const double radius_squared = radius * radius;
-    for (const auto &point : *map.cloud)
-    {
-        if ((point.getVector3fMap().cast<double>() - seed.translation()).squaredNorm() <= radius_squared)
-            local_map->push_back(point);
-    }
+    pcl::copyPointCloud(*map.cloud, indices, *local_map);
     auto near_scan = pcl::make_shared<Cloud>();
-    const double scan_radius_squared = (radius - 3.0) * (radius - 3.0);
+    // Leave room in the target crop for the largest accepted translation.
+    const double max_translation = initial_alignment ? 3.0 : 1.0;
+    const double scan_radius = radius - max_translation;
+    const double scan_radius_squared = scan_radius * scan_radius;
     for (const auto &point : *scan)
     {
         if (point.getVector3fMap().allFinite() && point.getVector3fMap().squaredNorm() <= scan_radius_squared)
             near_scan->push_back(point);
     }
-    if (near_scan->size() < 40 || local_map->size() < 40)
+
+    if (near_scan->size() < 40)
         return std::nullopt;
 
     const auto source = voxel_filter(near_scan);
     const auto target = voxel_filter(local_map);
     Cloud aligned;
-    const auto match = register_scan(source, target, seed, 2.0, 0.06, aligned);
+    const auto match = register_scan(source, target, map_from_body_guess,
+        initial_alignment ? 2.0 : 1.0, 0.06, aligned, max_iterations);
     if (!match || overlap(aligned, target) < min_overlap)
         return std::nullopt;
 
-    const Pose correction = seed.inverse() * *match;
-    if (correction.translation().norm() > 3.0 || Eigen::AngleAxisd(correction.rotation()).angle() > 0.52)
+    const Pose correction = map_from_body_guess.inverse() * *match;
+    if (correction.translation().norm() > max_translation ||
+        Eigen::AngleAxisd(correction.rotation()).angle() > (initial_alignment ? 0.52 : 0.26))
         return std::nullopt;
-    return *match * odom_from_lidar.inverse();
+    return match;
 }
 }

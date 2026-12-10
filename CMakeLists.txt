@@ -50,6 +50,7 @@ find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(message_filters REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(custom_msg REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
@@ -85,15 +86,20 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 )
 ament_export_dependencies(rosidl_default_runtime)
 
-add_executable(fastlio_mapping src/laserMapping.cpp src/mapping_backend.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
+add_library(fastlio_map_backend STATIC src/mapping_backend.cpp)
+target_compile_features(fastlio_map_backend PUBLIC cxx_std_17)
+target_include_directories(fastlio_map_backend SYSTEM PUBLIC ${PCL_INCLUDE_DIRS}
+  PRIVATE ${OCTOMAP_INCLUDE_DIRS})
+target_link_libraries(fastlio_map_backend PUBLIC ${PCL_LIBRARIES} Eigen3::Eigen
+  PRIVATE Ceres::ceres ${OCTOMAP_LIBRARIES})
+
+add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
 target_compile_features(fastlio_mapping PRIVATE cxx_std_17)
 target_include_directories(fastlio_mapping PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
-  ${PCL_INCLUDE_DIRS}
-  ${OCTOMAP_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping ${PCL_LIBRARIES} Eigen3::Eigen Ceres::ceres ${OCTOMAP_LIBRARIES})
+target_link_libraries(fastlio_mapping fastlio_map_backend)
 
 list(APPEND EOL_LIST "foxy" "galactic" "eloquent" "dashing" "crystal")
 
@@ -109,8 +115,13 @@ endif()
 
 ament_target_dependencies(fastlio_mapping ${dependencies})
 
+add_executable(fastlio_localization src/localization_node.cpp)
+target_link_libraries(fastlio_localization fastlio_map_backend)
+ament_target_dependencies(fastlio_localization
+  rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs tf2 tf2_ros message_filters pcl_conversions)
+
 # ---------------- Install --------------- #
-install(TARGETS fastlio_mapping
+install(TARGETS fastlio_mapping fastlio_localization
   DESTINATION lib/${PROJECT_NAME}
 )
 

@@ -28,6 +28,7 @@
   <depend>std_srvs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
+  <depend>message_filters</depend>
   <depend>pcl_conversions</depend>
   <depend>custom_msg</depend>
   <depend>libceres-dev</depend>
